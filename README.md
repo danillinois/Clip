@@ -50,15 +50,6 @@ npm run dev
 
 后端另外自带一个调试页面（`http://127.0.0.1:8000/`），可以直接查看原始上传、播放录音录像、绘制 IMU 曲线。
 
-## 数据的真实性边界
-
-界面里的数据分两类，做了明确区分：
-
-- **真实**：录音与录像时长、上传时间、IMU 推导出的发力峰值 / 爆发指数 / 动作节奏 / 静止占比 / 姿态波动、卡点时间戳、录像播放。这些标注为「IMU 50Hz 实测」。
-- **占位**：六维评分、难度等级、岩馆、教练点评文案、缩略图。这些来自 `sendsense-main/src/mockData.ts`，需要接入姿态分析与语言模型后才能变成真实值。
-
-后端只返回真实可推导的字段，算不出来的返回 `null`，由前端回退到占位数据。后端不可用时前端整体回退，界面不会空白。
-
 ## 文档
 
 - [`hardware-receiver/README.md`](hardware-receiver/README.md) — 后端接口、配置项、实现取舍
@@ -66,15 +57,3 @@ npm run dev
 - [`hardware-receiver/upload.json.schema`](hardware-receiver/upload.json.schema) — IMU 上传数据结构
 - [`sendsense-main/BACKEND_INTEGRATION.md`](sendsense-main/BACKEND_INTEGRATION.md) — 前端期望的接口契约
 - [`sendsense-main/AGENTS.md`](sendsense-main/AGENTS.md) — 前端原型的设计与运行时约定
-
-## 安全说明
-
-这套服务面向局域网联调，**不适合直接暴露到公网**：
-
-- 全程 HTTP 明文，Token 也是明文传输。
-- `POST /api/v1/camera/start` 能通过网络打开运行后端那台电脑的摄像头。
-- 读接口没有鉴权，同一局域网内任何人都能列出并播放已上传的录音与录像。
-
-`DEVICE_TOKEN` 只放在本地 `.env`（已被忽略），不要提交。采集到的录音、录像与 IMU 数据同样不入库。
-
-> 这是实验性的教练/风险提示工具，不是经过认证的安全设备。

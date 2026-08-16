@@ -1,0 +1,45 @@
+# 白名单式忽略：默认忽略仓库根下的一切，只显式收录本项目的两个子项目。
+# 这样这台机器上放在同一父目录的其他项目不会被误提交。
+/*
+!/.gitignore
+!/README.md
+!/hardware-receiver/
+!/sendsense-main/
+
+# 采集到的真实数据与录像（体积大且含个人影像，不入库）
+hardware-receiver/uploads/
+hardware-receiver/videos/
+hardware-receiver/events/
+
+# 凭据
+**/.env
+*.pem
+*.key
+
+# 依赖与构建产物
+node_modules/
+dist/
+.vite/
+test-results/
+playwright-report/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 临时与测试脚本
+_*.py
+_*.mjs
+_*.txt
+*.log
+test.wav
+body.json

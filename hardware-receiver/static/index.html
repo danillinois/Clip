@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>攀爬录音接收</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 16px; font-family: system-ui, "Segoe UI", sans-serif; line-height: 1.5; }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 16px; font-size: .9rem; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #999; display: inline-block; }
+  .dot.ok { background: #2e9e4f; }
+  .dot.bad { background: #d33; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  li { border: 1px solid rgba(128, 128, 128, .4); border-radius: 8px; padding: 12px; }
+  .title { font-weight: 600; word-break: break-all; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 8px 0; font-size: .875rem; }
+  dt { color: #777; }
+  dd { margin: 0; word-break: break-all; }
+  audio { width: 100%; margin-top: 8px; }
+  video { width: 100%; max-width: 480px; margin-top: 8px; border-radius: 6px; background: #000; }
+  .sub { font-size: .875rem; font-weight: 600; margin-top: 12px; word-break: break-all; }
+  .empty { color: #777; font-size: .9rem; }
+  .attachment { font-size: .875rem; margin-top: 6px; }
+  .warn { font-size: .8rem; color: #b45309; margin-top: 6px; }
+  .chart { width: 100%; max-width: 600px; height: auto; margin-top: 8px;
+           border: 1px solid rgba(128, 128, 128, .3); border-radius: 6px; }
+  .panel { border: 1px solid rgba(128, 128, 128, .4); border-radius: 8px; padding: 12px; margin-bottom: 16px; }
+  .panel .bar { margin: 8px 0 0; }
+  pre { margin: 10px 0 0; padding: 8px; background: rgba(128, 128, 128, .12);
+        border-radius: 6px; font-size: .8rem; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+  <h1>攀爬录音与录像</h1>
+  <div class="bar">
+    <span><span id="dot" class="dot"></span> <span id="status">正在连接…</span></span>
+    <span>录音：<strong id="count">0</strong></span>
+    <span>录像：<strong id="videoCount">0</strong></span>
+    <span>数据：<strong id="eventCount">0</strong></span>
+    <span id="camera">摄像头：--</span>
+    <span>更新时间：<span id="updated">--</span></span>
+    <label><input type="checkbox" id="auto" checked /> 每 3 秒自动刷新</label>
+    <button type="button" id="refresh">立即刷新</button>
+  </div>
+  <section class="panel">
+    <div class="sub" style="margin-top:0">接口测试（仅本地调试用）</div>
+    <div class="bar">
+      <label>Token <input type="password" id="token" placeholder="粘贴 DEVICE_TOKEN" size="24" /></label>
+      <label>attempt_id <input type="text" id="attempt" size="20" /></label>
+    </div>
+    <div class="bar">
+      <button type="button" id="btnStart">1. 开始录像</button>
+      <button type="button" id="btnStop">2. 停止录像</button>
+      <button type="button" id="btnUpload">3. 上传 WAV + IMU</button>
+      <button type="button" id="btnEvent">4. 上报测试数据</button>
+    </div>
+    <pre id="result">尚未调用。Token 只保存在本标签页，关闭即失效。</pre>
+  </section>
+
+  <ul id="list"></ul>
+  <p class="empty" id="empty" hidden>暂无数据，等待硬件上传或摄像头录制。</p>
+
+<script>
+  const el = (id) => document.getElementById(id);
+  const players = new Map();
+  let lastSignature = "";
+
+  const formatSize = (bytes) => {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB"];
+    const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    return `${(bytes / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}`;
+  };
+
+  const buildRows = (dl, rows) => {
+    for (const [key, value] of rows) {
+      const dt = document.createElement("dt");
+      dt.textContent = key;
+      const dd = document.createElement("dd");
+      dd.textContent = value;
+      dl.append(dt, dd);
+    }
+  };
+
+  // 按 attempt_id 把硬件录音、电脑录像和结构化数据归到同一张卡片。
+  const groupByAttempt = (audios, videos, events) => {
+    const groups = new Map();
+    const ensure = (key) => {
+      if (!groups.has(key)) groups.set(key, { key, audios: [], videos: [], events: [] });
+      return groups.get(key);
+    };
+
+    for (const audio of audios) ensure(audio.attempt_id || `audio:${audio.id}`).audios.push(audio);
+    for (const video of videos) ensure(video.attempt_id || `video:${video.video_id}`).videos.push(video);
+    for (const event of events) ensure(event.attempt_id || "event:未归类").events.push(event);
+    return [...groups.values()];
+  };
+
+  // IMU 摘要 + 按需绘制曲线（完整样本可能接近 1MB，不跟随 3 秒轮询自动加载）
+  const renderImu = (imu) => {
+    const box = document.createElement("div");
+    const label = document.createElement("div");
+    label.className = "sub";
+    label.textContent = `IMU 数据 ${imu.sample_count} 条样本`;
+
+    const dl = document.createElement("dl");
+    buildRows(dl, [
+      ["标称频率", `${imu.sample_rate_hz ?? "?"} Hz`],
+      ["实测频率", `${imu.effective_hz ?? "?"} Hz`],
+      ["时间跨度", `${imu.t_span_ms ?? "?"} ms`],
+      ["声明时长", `${imu.duration_ms ?? "?"} ms`],
+      ["振动样本", `${imu.haptic_sample_count ?? 0} 条`],
+      ["加速度峰值", `${imu.peak_accel_g ?? "?"} g`],
+      ["加速度均值", `${imu.mean_accel_g ?? "?"} g`],
+      ["角速度峰值", `${imu.peak_gyro_dps ?? "?"} dps`],
+      ["t_ms 单调", imu.t_ms_monotonic ? "是" : "否"],
+    ]);
+    box.append(label, dl);
+
+    for (const warning of imu.warnings || []) {
+      const warn = document.createElement("div");
+      warn.className = "warn";
+      warn.textContent = `IMU 警告：${warning}`;
+      box.append(warn);
+    }
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "绘制 IMU 曲线";
+    const canvas = document.createElement("canvas");
+    canvas.className = "chart";
+    canvas.width = 600;
+    canvas.height = 160;
+    canvas.hidden = true;
+
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      button.textContent = "加载中…";
+      try {
+        const response = await fetch(imu.url, { cache: "no-store" });
+        const data = await response.json();
+        drawImu(canvas, data.samples || []);
+        canvas.hidden = false;
+        button.textContent = "重新绘制";
+      } catch (error) {
+        button.textContent = `加载失败：${error.message}`;
+      } finally {
+        button.disabled = false;
+      }
+    });
+    box.append(button, canvas);
+    return box;
+  };
+
+  // 画合加速度随时间的变化，振动期间的样本用底色标出
+  const drawImu = (canvas, samples) => {
+    const context = canvas.getContext("2d");
+    const { width, height } = canvas;
+    context.clearRect(0, 0, width, height);
+    if (!samples.length) return;
+
+    const times = samples.map((s) => s.t_ms ?? 0);
+    const values = samples.map((s) =>
+      Math.hypot(s.ax_g ?? 0, s.ay_g ?? 0, s.az_g ?? 0));
+    const tMin = Math.min(...times);
+    const tMax = Math.max(...times) || 1;
+    const vMax = Math.max(...values, 1);
+    const x = (t) => ((t - tMin) / (tMax - tMin || 1)) * (width - 1);
+    const y = (v) => height - 1 - (v / vMax) * (height - 12);
+
+    context.fillStyle = "rgba(220, 38, 38, .18)";
+    samples.forEach((sample, index) => {
+      if (!sample.haptic_active) return;
+      const left = x(times[index]);
+      const right = index + 1 < times.length ? x(times[index + 1]) : left + 1;
+      context.fillRect(left, 0, Math.max(right - left, 1), height);
+    });
+
+    context.strokeStyle = "#2563eb";
+    context.lineWidth = 1;
+    context.beginPath();
+    values.forEach((value, index) => {
+      const px = x(times[index]);
+      const py = y(value);
+      if (index === 0) context.moveTo(px, py);
+      else context.lineTo(px, py);
+    });
+    context.stroke();
+
+    context.fillStyle = "#777";
+    context.font = "11px system-ui";
+    context.fillText(`${vMax.toFixed(2)} g`, 4, 12);
+    context.fillText(`${((tMax - tMin) / 1000).toFixed(1)} s`, width - 42, height - 4);
+  };
+
+  const renderGroup = (group) => {
+    const li = document.createElement("li");
+    const title = document.createElement("div");
+    title.className = "title";
+    title.textContent = group.key.includes(":") ? "未提供 attempt_id" : `记录 ${group.key}`;
+    li.append(title);
+
+    for (const item of group.audios) {
+      const section = document.createElement("div");
+      const label = document.createElement("div");
+      label.className = "sub";
+      label.textContent = `硬件录音 ${item.filename}`;
+      const dl = document.createElement("dl");
+      buildRows(dl, [
+        ["设备", item.device_id || "未提供"],
+        ["路线", item.route_id || "未提供"],
+        ["时长", `${item.duration_seconds ?? 0} 秒`],
+        ["大小", formatSize(item.size_bytes)],
+        ["格式", `${item.channels}ch / ${item.sample_rate_hz}Hz / ${item.bit_depth}bit`],
+        ["上传时间", (item.uploaded_at || "").replace("T", " ")],
+        ["来源 IP", item.client_ip || "未知"],
+      ]);
+      const audio = document.createElement("audio");
+      audio.controls = true;
+      audio.preload = "none";
+      audio.src = item.audio_url;
+      players.set(item.id, audio);
+      section.append(label, dl, audio);
+
+      for (const file of item.attachments || []) {
+        const row = document.createElement("div");
+        row.className = "attachment";
+
+        const link = document.createElement("a");
+        link.href = file.url;
+        link.textContent = `${file.original_filename} (${formatSize(file.size_bytes)})`;
+        link.target = "_blank";
+        link.rel = "noopener";
+        row.append(document.createTextNode(`附件 ${file.field}：`), link);
+        section.append(row);
+
+        if (file.json !== undefined) {
+          const box = document.createElement("pre");
+          box.textContent = JSON.stringify(file.json, null, 2);
+          section.append(box);
+        } else if (file.json_error) {
+          const warn = document.createElement("div");
+          warn.className = "warn";
+          warn.textContent = `JSON 解析失败：${file.json_error}`;
+          section.append(warn);
+        }
+      }
+
+      if (item.imu) section.append(renderImu(item.imu));
+
+      if (item.ignored_fields?.length) {
+        const warn = document.createElement("div");
+        warn.className = "warn";
+        warn.textContent = `未识别的表单字段（已忽略）：${item.ignored_fields.join(", ")}`;
+        section.append(warn);
+      }
+      li.append(section);
+    }
+
+    for (const item of group.videos) {
+      const section = document.createElement("div");
+      const label = document.createElement("div");
+      label.className = "sub";
+      label.textContent = `电脑录像 ${item.filename}`;
+      const dl = document.createElement("dl");
+      buildRows(dl, [
+        ["设备", item.device_id || "未提供"],
+        ["时长", `${item.duration_seconds ?? 0} 秒`],
+        ["大小", formatSize(item.size_bytes)],
+        ["画面", `${item.resolution || "未知"} @ ${item.actual_fps ?? "?"}fps`],
+        ["开始时间", (item.started_at || "").replace("T", " ")],
+        ["结束原因", item.stop_reason || "录制中"],
+      ]);
+      section.append(label, dl);
+      if (item.size_bytes) {
+        const video = document.createElement("video");
+        video.controls = true;
+        video.preload = "none";
+        video.src = item.video_url;
+        players.set(item.video_id, video);
+        section.append(video);
+      }
+      li.append(section);
+    }
+
+    if (group.events.length) {
+      const label = document.createElement("div");
+      label.className = "sub";
+      label.textContent = `结构化数据 ${group.events.length} 条（最新 5 条）`;
+      const box = document.createElement("pre");
+      box.textContent = group.events.slice(-5).reverse()
+        .map((event) => JSON.stringify(event)).join("\n");
+      li.append(label, box);
+    }
+    return li;
+  };
+
+  const load = async () => {
+    try {
+      const [audioRes, videoRes, cameraRes, eventRes] = await Promise.all([
+        fetch("/api/v1/attempts", { cache: "no-store" }),
+        fetch("/api/v1/videos", { cache: "no-store" }),
+        fetch("/api/v1/camera/status", { cache: "no-store" }),
+        fetch("/api/v1/events?limit=200", { cache: "no-store" }),
+      ]);
+      if (!audioRes.ok) throw new Error(`HTTP ${audioRes.status}`);
+      const audios = (await audioRes.json()).items || [];
+      const videos = videoRes.ok ? (await videoRes.json()).items || [] : [];
+      const camera = cameraRes.ok ? await cameraRes.json() : { recording: false };
+      const events = eventRes.ok ? (await eventRes.json()).items || [] : [];
+
+      // 只有记录集合变化时才重建 DOM，否则会打断正在缓冲或播放的播放器。
+      const signature = JSON.stringify([
+        audios.map((item) => item.id),
+        videos.map((item) => [item.video_id, item.size_bytes]),
+        events.length,
+      ]);
+      if (signature !== lastSignature) {
+        lastSignature = signature;
+        players.clear();
+        el("list").replaceChildren(...groupByAttempt(audios, videos, events).map(renderGroup));
+      }
+
+      el("count").textContent = audios.length;
+      el("videoCount").textContent = videos.length;
+      el("eventCount").textContent = events.length;
+      el("camera").textContent = camera.recording
+        ? `摄像头：录制中 ${camera.attempt_id}（${camera.elapsed_seconds ?? 0}s）`
+        : "摄像头：空闲";
+      el("empty").hidden = audios.length + videos.length + events.length > 0;
+      el("updated").textContent = new Date().toLocaleTimeString();
+      el("status").textContent = "服务正常";
+      el("dot").className = "dot ok";
+    } catch (error) {
+      el("status").textContent = `无法连接服务：${error.message}`;
+      el("dot").className = "dot bad";
+    }
+  };
+
+  let timer = null;
+  const syncTimer = () => {
+    clearInterval(timer);
+    if (el("auto").checked) timer = setInterval(load, 3000);
+  };
+
+  // ---- 接口测试面板 ----
+
+  const show = (label, status, payload) => {
+    const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+    el("result").textContent = `${new Date().toLocaleTimeString()}  ${label}  HTTP ${status}\n${text}`;
+    load();
+  };
+
+  const token = () => el("token").value.trim();
+
+  const call = async (label, path, options = {}) => {
+    if (!token()) {
+      el("result").textContent = "请先填入 Token。";
+      return;
+    }
+    sessionStorage.setItem("token", token());
+    el("result").textContent = `${label} 请求中…`;
+    try {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token()}`, ...(options.headers || {}) },
+        body: options.body,
+      });
+      const text = await response.text();
+      let payload = text;
+      try { payload = JSON.parse(text); } catch { /* 保留原始文本 */ }
+      show(label, response.status, payload);
+    } catch (error) {
+      show(label, "失败", error.message);
+    }
+  };
+
+  // 生成一段 1 秒 16kHz 单声道正弦波 WAV，用于验证上传链路。
+  const buildTestWav = () => {
+    const rate = 16000;
+    const samples = rate;
+    const buffer = new ArrayBuffer(44 + samples * 2);
+    const view = new DataView(buffer);
+    const text = (offset, value) => {
+      for (let i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i));
+    };
+    text(0, "RIFF");
+    view.setUint32(4, 36 + samples * 2, true);
+    text(8, "WAVEfmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    text(36, "data");
+    view.setUint32(40, samples * 2, true);
+    for (let i = 0; i < samples; i += 1) {
+      view.setInt16(44 + i * 2, Math.round(12000 * Math.sin(i * 0.05)), true);
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+  };
+
+  el("btnStart").addEventListener("click", () => call("开始录像", "/api/v1/camera/start", {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ attempt_id: el("attempt").value.trim(), device_id: "web-test" }),
+  }));
+
+  el("btnStop").addEventListener("click", () => call("停止录像", "/api/v1/camera/stop"));
+
+  el("btnEvent").addEventListener("click", () => call("上报测试数据", "/api/v1/events", {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      attempt_id: el("attempt").value.trim(),
+      device_id: "web-test",
+      type: "test_metric",
+      data: { grip_score: 0.82, note: "来自页面的测试数据" },
+    }),
+  }));
+
+  // 按 upload.json.schema 生成一份 IMU JSON：50Hz、2 秒、中间有一段振动
+  const buildTestImu = (attemptId) => {
+    const rate = 50;
+    const durationMs = 2000;
+    const samples = [];
+    for (let i = 0; i < (durationMs / 1000) * rate; i += 1) {
+      const t = i * (1000 / rate);
+      const haptic = t >= 800 && t < 1240;
+      const swing = Math.sin(i / 4);
+      samples.push({
+        t_ms: Math.round(t),
+        ax_g: Number((swing * 0.4 + (haptic ? 1.2 : 0)).toFixed(3)),
+        ay_g: Number((0.55 + swing * 0.1).toFixed(3)),
+        az_g: Number((0.86 - swing * 0.05).toFixed(3)),
+        gx_dps: Number((swing * 30).toFixed(2)),
+        gy_dps: Number((-swing * 12).toFixed(2)),
+        gz_dps: Number((swing * 4).toFixed(2)),
+        haptic_active: haptic,
+      });
+    }
+    return {
+      device_id: "web-test",
+      attempt_id: attemptId,
+      sample_rate_hz: rate,
+      duration_ms: durationMs,
+      samples,
+    };
+  };
+
+  el("btnUpload").addEventListener("click", () => {
+    const attemptId = el("attempt").value.trim();
+    const imu = buildTestImu(attemptId);
+    const form = new FormData();
+    form.append("audio", buildTestWav(), "browser-test.wav");
+    form.append("imu", new Blob([JSON.stringify(imu)], { type: "application/json" }),
+                "browser-test-imu.json");
+    form.append("device_id", "web-test");
+    form.append("attempt_id", attemptId);
+    form.append("duration_ms", String(imu.duration_ms));
+    form.append("imu_sample_rate_hz", String(imu.sample_rate_hz));
+    call("上传 WAV + IMU", "/api/v1/attempts/upload", { body: form });
+  });
+
+  el("token").value = sessionStorage.getItem("token") || "";
+  el("attempt").value = `test-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}`;
+  el("refresh").addEventListener("click", load);
+  el("auto").addEventListener("change", syncTimer);
+  load();
+  syncTimer();
+</script>
+</body>
+</html>

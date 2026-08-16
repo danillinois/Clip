@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://climbing-clip.local/schemas/imu-upload-v1.schema.json",
+  "title": "Climbing Clip Complete IMU Upload v1",
+  "description": "Complete locally captured 50 Hz IMU data. Uploaded after an attempt as the application/json file field named imu in the same multipart/form-data request as the WAV audio field.",
+  "$comment": "Realtime /api/v1/realtime/analyze polls contain samples:[] and are not represented by this schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "device_id",
+    "attempt_id",
+    "sample_rate_hz",
+    "duration_ms",
+    "samples"
+  ],
+  "properties": {
+    "device_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Stable device identifier. Current firmware sends clip-001."
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "description": "Attempt identifier shared by the WAV, IMU JSON, camera recording, and realtime windows."
+    },
+    "sample_rate_hz": {
+      "type": "integer",
+      "const": 50,
+      "description": "Nominal IMU sampling rate in hertz."
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 120000,
+      "description": "Final WAV duration in milliseconds."
+    },
+    "samples": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 6000,
+      "description": "Time-ordered IMU samples. The backend must additionally verify that t_ms is monotonically non-decreasing.",
+      "items": {
+        "$ref": "#/$defs/imu_sample"
+      }
+    }
+  },
+  "$defs": {
+    "imu_sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "t_ms",
+        "ax_g",
+        "ay_g",
+        "az_g",
+        "gx_dps",
+        "gy_dps",
+        "gz_dps",
+        "haptic_active"
+      ],
+      "properties": {
+        "t_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000,
+          "description": "Milliseconds since the attempt recording started. Uses the same relative clock as the WAV and realtime windows."
+        },
+        "ax_g": {
+          "type": "number",
+          "minimum": -8,
+          "maximum": 8,
+          "description": "X-axis acceleration in g."
+        },
+        "ay_g": {
+          "type": "number",
+          "minimum": -8,
+          "maximum": 8,
+          "description": "Y-axis acceleration in g."
+        },
+        "az_g": {
+          "type": "number",
+          "minimum": -8,
+          "maximum": 8,
+          "description": "Z-axis acceleration in g."
+        },
+        "gx_dps": {
+          "type": "number",
+          "minimum": -1000,
+          "maximum": 1000,
+          "description": "X-axis angular velocity in degrees per second."
+        },
+        "gy_dps": {
+          "type": "number",
+          "minimum": -1000,
+          "maximum": 1000,
+          "description": "Y-axis angular velocity in degrees per second."
+        },
+        "gz_dps": {
+          "type": "number",
+          "minimum": -1000,
+          "maximum": 1000,
+          "description": "Z-axis angular velocity in degrees per second."
+        },
+        "haptic_active": {
+          "type": "boolean",
+          "description": "True when the vibration motor was active. Preserve these samples in the archive but exclude them from motion-risk inference."
+        }
+      }
+    }
+  }
+}

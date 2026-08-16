@@ -1,0 +1,6 @@
+.env
+uploads/
+videos/
+events/
+__pycache__/
+*.pyc
